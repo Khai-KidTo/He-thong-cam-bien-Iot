@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field
+
+from messaging import QueueUnavailableError, RabbitMQReadingPublisher
 
 
 class SensorCreate(BaseModel):
@@ -23,9 +26,17 @@ class ReadingCreate(BaseModel):
     measured_at: datetime | None = None
 
 
-def create_app(database_path: str | Path | None = None) -> FastAPI:
+def create_app(
+    database_path: str | Path | None = None,
+    reading_publisher: Callable[[dict[str, object]], None] | None = None,
+) -> FastAPI:
     db_path = Path(database_path or os.getenv("DATABASE_PATH", "iot_monitor.db"))
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    publish_reading = (
+        reading_publisher
+        if reading_publisher is not None
+        else RabbitMQReadingPublisher().publish
+    )
 
     def connect() -> Generator[sqlite3.Connection, None, None]:
         connection = sqlite3.connect(db_path)
@@ -88,7 +99,7 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
             "created_at": created_at,
         }
 
-    @app.post("/sensors/{sensor_id}/readings", status_code=status.HTTP_201_CREATED)
+    @app.post("/sensors/{sensor_id}/readings", status_code=status.HTTP_202_ACCEPTED)
     def receive_reading(
         sensor_id: int,
         payload: ReadingCreate,
@@ -102,20 +113,26 @@ def create_app(database_path: str | Path | None = None) -> FastAPI:
 
         measured_at = (payload.measured_at or datetime.now(timezone.utc)).isoformat()
         received_at = datetime.now(timezone.utc).isoformat()
-        cursor = connection.execute(
-            """
-            INSERT INTO readings (sensor_id, value, measured_at, received_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (sensor_id, payload.value, measured_at, received_at),
-        )
-        connection.commit()
-        return {
-            "id": cursor.lastrowid,
+        message = {
             "sensor_id": sensor_id,
             "value": payload.value,
             "measured_at": measured_at,
             "received_at": received_at,
+        }
+        try:
+            publish_reading(message)
+        except QueueUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Reading queue is unavailable",
+            ) from exc
+
+        return {
+            "sensor_id": sensor_id,
+            "value": payload.value,
+            "measured_at": measured_at,
+            "received_at": received_at,
+            "status": "queued",
         }
 
     return app
