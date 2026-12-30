@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator
@@ -20,7 +23,14 @@ from fastapi import (
 from pydantic import BaseModel, Field
 
 from database import initialize_database
-from messaging import QueueUnavailableError, RabbitMQReadingPublisher
+from messaging import (
+    AlertConsumer,
+    QueueUnavailableError,
+    RabbitMQAlertConsumer,
+    RabbitMQReadingPublisher,
+)
+
+LOGGER = logging.getLogger(__name__)
 
 
 class SensorCreate(BaseModel):
@@ -36,6 +46,79 @@ class ReadingCreate(BaseModel):
     measured_at: datetime | None = None
 
 
+class AlertHub:
+    def __init__(self, consumer: RabbitMQAlertConsumer) -> None:
+        self.consumer = consumer
+        self.subscribers: set[asyncio.Queue[dict[str, object]]] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self.ready_event = threading.Event()
+        self.startup_error: Exception | None = None
+
+    async def subscribe(self) -> asyncio.Queue[dict[str, object]]:
+        subscriber: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        self.subscribers.add(subscriber)
+        if self.thread is None:
+            self.loop = asyncio.get_running_loop()
+            self.thread = threading.Thread(
+                target=self._consume_alerts,
+                name="rabbitmq-alert-consumer",
+                daemon=True,
+            )
+            self.thread.start()
+
+        connected = await asyncio.to_thread(self.ready_event.wait, 5)
+        if not connected or self.startup_error is not None:
+            self.subscribers.discard(subscriber)
+            raise QueueUnavailableError(
+                "Alert notification service is unavailable"
+            ) from self.startup_error
+        return subscriber
+
+    def unsubscribe(self, subscriber: asyncio.Queue[dict[str, object]]) -> None:
+        self.subscribers.discard(subscriber)
+
+    async def stop(self) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            await asyncio.to_thread(self.thread.join, 2)
+            if self.thread.is_alive():
+                LOGGER.error("RabbitMQ alert consumer did not stop cleanly")
+
+    def _consume_alerts(self) -> None:
+        try:
+            self.consumer.consume(
+                on_alert=self._schedule_broadcast,
+                stop_event=self.stop_event,
+                on_connected=self._mark_connected,
+                on_error=self._mark_error,
+            )
+        finally:
+            if not self.ready_event.is_set():
+                self.startup_error = RuntimeError(
+                    "Alert consumer stopped before connecting to RabbitMQ"
+                )
+                self.ready_event.set()
+
+    def _mark_connected(self) -> None:
+        self.startup_error = None
+        self.ready_event.set()
+
+    def _mark_error(self, error: Exception) -> None:
+        LOGGER.error("RabbitMQ alert consumer connection failed: %s", error)
+        self.startup_error = error
+        self.ready_event.set()
+
+    def _schedule_broadcast(self, alert: dict[str, object]) -> None:
+        if self.loop is not None:
+            self.loop.call_soon_threadsafe(self._broadcast, alert)
+
+    def _broadcast(self, alert: dict[str, object]) -> None:
+        for subscriber in tuple(self.subscribers):
+            subscriber.put_nowait(alert)
+
+
 def _utc_iso(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
@@ -45,6 +128,7 @@ def _utc_iso(value: datetime) -> str:
 def create_app(
     database_path: str | Path | None = None,
     reading_publisher: Callable[[dict[str, object]], None] | None = None,
+    alert_consumer: AlertConsumer | None = None,
 ) -> FastAPI:
     db_path = Path(database_path or os.getenv("DATABASE_PATH", "iot_monitor.db"))
     initialize_database(db_path)
@@ -53,6 +137,14 @@ def create_app(
         if reading_publisher is not None
         else RabbitMQReadingPublisher().publish
     )
+    alert_hub = AlertHub(alert_consumer or RabbitMQAlertConsumer())
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            await alert_hub.stop()
 
     def connect() -> Generator[sqlite3.Connection, None, None]:
         connection = sqlite3.connect(db_path)
@@ -63,7 +155,11 @@ def create_app(
         finally:
             connection.close()
 
-    app = FastAPI(title="IoT Sensor Monitoring API", version="0.1.0")
+    app = FastAPI(
+        title="IoT Sensor Monitoring API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
 
     @app.post("/sensors", status_code=status.HTTP_201_CREATED)
     def register_sensor(
@@ -218,41 +314,41 @@ def create_app(
 
     @app.websocket("/ws/alerts")
     async def alert_stream(websocket: WebSocket) -> None:
-        with sqlite3.connect(db_path) as connection:
-            last_seen_id = connection.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM readings"
-            ).fetchone()[0]
         await websocket.accept()
-
         try:
+            subscriber = await alert_hub.subscribe()
+        except QueueUnavailableError:
+            await websocket.close(
+                code=1013,
+                reason="Alert notification service is unavailable",
+            )
+            return
+
+        async def wait_for_disconnect() -> None:
             while True:
-                with sqlite3.connect(db_path) as connection:
-                    connection.row_factory = sqlite3.Row
-                    alerts = connection.execute(
-                        """
-                        SELECT r.id, r.sensor_id, s.name AS sensor_name, s.unit,
-                               r.value, s.alert_threshold, r.measured_at
-                        FROM readings AS r
-                        JOIN sensors AS s ON s.id = r.sensor_id
-                        WHERE r.id > ? AND r.is_alert = 1
-                        ORDER BY r.id
-                        LIMIT 100
-                        """,
-                        (last_seen_id,),
-                    ).fetchall()
-                for alert in alerts:
-                    await websocket.send_json(
-                        {"type": "alert", **dict(alert), "is_alert": True}
-                    )
-                    last_seen_id = alert["id"]
-                try:
-                    message = await asyncio.wait_for(websocket.receive(), timeout=0.5)
-                except TimeoutError:
-                    continue
+                message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
                     return
+
+        disconnect_task = asyncio.create_task(wait_for_disconnect())
+        try:
+            while not disconnect_task.done():
+                alert_task = asyncio.create_task(subscriber.get())
+                done, _ = await asyncio.wait(
+                    (alert_task, disconnect_task),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if disconnect_task in done:
+                    alert_task.cancel()
+                    await asyncio.gather(alert_task, return_exceptions=True)
+                    return
+                await websocket.send_json(alert_task.result())
         except WebSocketDisconnect:
             return
+        finally:
+            disconnect_task.cancel()
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+            alert_hub.unsubscribe(subscriber)
 
     return app
 

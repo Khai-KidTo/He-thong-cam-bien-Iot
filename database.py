@@ -27,6 +27,12 @@ def initialize_database(database_path: str | Path) -> None:
                 received_at TEXT NOT NULL,
                 is_alert INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS alert_outbox (
+                reading_id INTEGER PRIMARY KEY REFERENCES readings(id),
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                published_at TEXT
+            );
             """
         )
         columns = {row[1] for row in connection.execute("PRAGMA table_info(readings)")}
@@ -40,5 +46,7 @@ def initialize_database(database_path: str | Path) -> None:
                 ON readings(sensor_id, measured_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_readings_alert_id
                 ON readings(is_alert, id);
+            CREATE INDEX IF NOT EXISTS idx_alert_outbox_pending
+                ON alert_outbox(published_at, reading_id);
             """
         )

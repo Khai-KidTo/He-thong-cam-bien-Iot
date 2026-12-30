@@ -10,6 +10,21 @@ from messaging import QueueUnavailableError
 from monitor_worker import MonitorWorker
 
 
+class FakeAlertBroker:
+    def __init__(self):
+        self.on_alert = None
+
+    def consume(self, on_alert, stop_event, on_connected, on_error):
+        self.on_alert = on_alert
+        on_connected()
+        stop_event.wait()
+
+    def publish(self, message):
+        if self.on_alert is None:
+            raise QueueUnavailableError("No alert consumer is connected")
+        self.on_alert(message)
+
+
 def test_register_sensor_and_receive_reading(tmp_path):
     client = TestClient(
         create_app(tmp_path / "test.db", reading_publisher=lambda _: None)
@@ -179,7 +194,14 @@ def test_reading_queries_support_latest_and_time_range(tmp_path):
 
 def test_alert_websocket_sends_new_threshold_breach(tmp_path):
     database_path = tmp_path / "test.db"
-    client = TestClient(create_app(database_path, reading_publisher=lambda _: None))
+    alert_broker = FakeAlertBroker()
+    client = TestClient(
+        create_app(
+            database_path,
+            reading_publisher=lambda _: None,
+            alert_consumer=alert_broker,
+        )
+    )
     sensor = client.post(
         "/sensors",
         json={
@@ -189,7 +211,10 @@ def test_alert_websocket_sends_new_threshold_breach(tmp_path):
             "alert_threshold": 35,
         },
     ).json()
-    worker = MonitorWorker(database_path=database_path)
+    worker = MonitorWorker(
+        database_path=database_path,
+        alert_publisher=alert_broker.publish,
+    )
 
     with client.websocket_connect("/ws/alerts") as websocket:
         def persist_alert():
@@ -202,11 +227,13 @@ def test_alert_websocket_sends_new_threshold_breach(tmp_path):
                     "received_at": "2026-12-04T10:00:01Z",
                 }
             )
+            worker.publish_pending_alerts()
 
         Thread(target=persist_alert, daemon=True).start()
         alert = websocket.receive_json()
 
     assert alert["type"] == "alert"
+    assert alert["id"] == 1
     assert alert["sensor_id"] == sensor["id"]
     assert alert["value"] == 36
     assert alert["alert_threshold"] == 35
