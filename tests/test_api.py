@@ -191,6 +191,35 @@ def test_reading_queries_support_latest_and_time_range(tmp_path):
     assert history.status_code == 200
     assert [reading["value"] for reading in history.json()] == [36]
 
+    exact_boundary = client.get(
+        f"/sensors/{sensor['id']}/readings",
+        params={
+            "start_time": "2026-12-04T11:00:00Z",
+            "end_time": "2026-12-04T11:00:00Z",
+        },
+    )
+    assert [reading["value"] for reading in exact_boundary.json()] == [36]
+
+    first_page = client.get(
+        f"/sensors/{sensor['id']}/readings",
+        params={"limit": 1, "offset": 0},
+    )
+    second_page = client.get(
+        f"/sensors/{sensor['id']}/readings",
+        params={"limit": 1, "offset": 1},
+    )
+    assert [reading["value"] for reading in first_page.json()] == [36]
+    assert [reading["value"] for reading in second_page.json()] == [30]
+
+    reversed_range = client.get(
+        f"/sensors/{sensor['id']}/readings",
+        params={
+            "start_time": "2026-12-04T12:00:00Z",
+            "end_time": "2026-12-04T10:00:00Z",
+        },
+    )
+    assert reversed_range.status_code == 400
+
 
 def test_alert_websocket_sends_new_threshold_breach(tmp_path):
     database_path = tmp_path / "test.db"

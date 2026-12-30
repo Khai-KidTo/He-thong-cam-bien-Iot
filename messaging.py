@@ -6,7 +6,6 @@ import os
 import socket
 from collections.abc import Callable
 from threading import Event
-from typing import Protocol
 
 import pika
 
@@ -17,16 +16,6 @@ ALERT_EXCHANGE = "sensor.alerts"
 
 class QueueUnavailableError(RuntimeError):
     pass
-
-
-class AlertConsumer(Protocol):
-    def consume(
-        self,
-        on_alert: Callable[[dict[str, object]], None],
-        stop_event: Event,
-        on_connected: Callable[[], None],
-        on_error: Callable[[Exception], None],
-    ) -> None: ...
 
 
 class RabbitMQAlertPublisher:

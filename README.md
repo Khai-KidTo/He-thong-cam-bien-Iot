@@ -44,7 +44,7 @@ Alert consumer chi ket noi RabbitMQ khi co client WebSocket dau tien. Queue mac 
 - `POST /sensors/{id}/readings`: gui `value` va tuy chon `measured_at`. So lieu duoc xep hang doi, khong ghi truc tiep tu API.
 - `GET /sensors`: danh sach cam bien.
 - `GET /sensors/{id}/readings/latest`: so lieu moi nhat; tra `404` neu cam bien chua co so lieu.
-- `GET /sensors/{id}/readings`: lich su, sap xep moi nhat truoc; ho tro `start_time`, `end_time`, `limit` (1-1000) va `offset`.
+- `GET /sensors/{id}/readings`: lich su, sap xep moi nhat truoc; ho tro `start_time`, `end_time` (bao gom ca hai moc), `limit` (1-1000) va `offset`.
 - `WS /ws/alerts`: nhan JSON canh bao qua RabbitMQ fanout, bao gom `id` so do, cam bien, gia tri, nguong va thoi diem do. Chi client dang ket noi nhan canh bao realtime; lich su van duoc tra cuu tu SQLite. Neu RabbitMQ khong kha dung, server dong ket noi voi ma `1013`.
 
 Thoi gian duoc chuan hoa ve UTC. Truong `is_alert` la `true` khi `value > alert_threshold`; gia tri bang nguong khong kich hoat canh bao.

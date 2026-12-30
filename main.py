@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Generator
+from typing import Generator, Protocol
 
 from fastapi import (
     Depends,
@@ -24,7 +24,6 @@ from pydantic import BaseModel, Field
 
 from database import initialize_database
 from messaging import (
-    AlertConsumer,
     QueueUnavailableError,
     RabbitMQAlertConsumer,
     RabbitMQReadingPublisher,
@@ -44,6 +43,16 @@ class SensorCreate(BaseModel):
 class ReadingCreate(BaseModel):
     value: float = Field(allow_inf_nan=False)
     measured_at: datetime | None = None
+
+
+class AlertConsumer(Protocol):
+    def consume(
+        self,
+        on_alert: Callable[[dict[str, object]], None],
+        stop_event: threading.Event,
+        on_connected: Callable[[], None],
+        on_error: Callable[[Exception], None],
+    ) -> None: ...
 
 
 class AlertHub:
